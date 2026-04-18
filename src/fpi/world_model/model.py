@@ -1,0 +1,254 @@
+"""World Model — the predictive engine.
+
+The world model wraps associative memory to provide higher-level operations:
+predict the next signal, measure surprise, and update the model based on
+prediction error. This is where "understanding" lives.
+
+In Phase 2, the world model also learns action-conditional predictions:
+"from state S, if I take action A, I expect to end up in state S' with
+vitality change V." This is what enables volition — the agent can simulate
+different futures and choose.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from ..primitives.signal import Signal
+from ..primitives.pattern import Pattern
+from ..memory.associative import AssociativeMemory
+
+
+class WorldModel:
+    """Predictive model that learns temporal structure in signal streams.
+
+    The world model:
+    1. Observes signals and categorizes them into patterns.
+    2. Builds associations between consecutive patterns.
+    3. Uses those associations to predict what comes next.
+    4. Measures surprise when predictions are wrong.
+    5. Updates itself based on surprise.
+    6. Learns action-conditional predictions: (state, action) → (outcome, vitality).
+
+    Attributes:
+        memory: The underlying associative memory.
+        current_pattern: The pattern matched by the most recent observation.
+        prev_pattern: The pattern before the most recent observation.
+        last_prediction: The pattern predicted before the latest observation.
+        last_surprise: Surprise value from the most recent observation.
+        total_surprise: Cumulative surprise across the model's lifetime.
+        observation_count: Total observations processed.
+    """
+
+    def __init__(
+        self,
+        similarity_threshold: float = 0.8,
+        max_patterns: int | None = None,
+        max_associations: int | None = None,
+        association_decay_rate: float = 0.0,
+        maintenance_cost_per_pattern: float = 0.0,
+        maintenance_cost_per_association: float = 0.0,
+    ) -> None:
+        self.memory = AssociativeMemory(
+            similarity_threshold=similarity_threshold,
+            max_patterns=max_patterns,
+            max_associations=max_associations,
+            association_decay_rate=association_decay_rate,
+            maintenance_cost_per_pattern=maintenance_cost_per_pattern,
+            maintenance_cost_per_association=maintenance_cost_per_association,
+        )
+        self.current_pattern: Pattern | None = None
+        self.prev_pattern: Pattern | None = None
+        self.last_prediction: tuple[Pattern, float] | None = None
+        self.last_surprise: float = 1.0
+        self.total_surprise: float = 0.0
+        self.observation_count: int = 0
+
+        # Action-conditional predictions:
+        # (pattern_id, action) → {target_pattern_id: strength}
+        self._action_transitions: dict[tuple[int, int], dict[int, float]] = {}
+        # (pattern_id, action) → average vitality delta
+        self._action_vitality: dict[tuple[int, int], float] = {}
+
+    def observe(self, signal: Signal) -> float:
+        """Process a new signal. Returns the surprise value.
+
+        This is the main entry point — one call per timestep. It:
+        1. Categorizes the signal into a pattern
+        2. Compares reality (this pattern) to the last prediction
+        3. Updates associations based on whether the prediction was right
+        4. Generates a new prediction for the next timestep
+        """
+        # Track previous pattern before updating
+        self.prev_pattern = self.current_pattern
+
+        # Categorize the incoming signal
+        new_pattern = self.memory.store(signal)
+
+        # Measure surprise against prediction
+        surprise = self._compute_surprise(new_pattern)
+        self.last_surprise = surprise
+        self.total_surprise += surprise
+        self.observation_count += 1
+
+        # Update associations based on prediction accuracy
+        if self.prev_pattern is not None:
+            if surprise < 0.5:
+                # Prediction was roughly right — reinforce
+                self.memory.associate(
+                    self.prev_pattern.pattern_id,
+                    new_pattern.pattern_id,
+                    reinforce=True,
+                )
+            else:
+                # Prediction was wrong — weaken wrong association, reinforce correct one
+                if self.last_prediction is not None:
+                    self.memory.weaken(
+                        self.prev_pattern.pattern_id,
+                        self.last_prediction[0].pattern_id,
+                    )
+                self.memory.associate(
+                    self.prev_pattern.pattern_id,
+                    new_pattern.pattern_id,
+                    reinforce=True,
+                )
+
+        # Generate prediction for the next timestep
+        self.last_prediction = self.memory.predict_next(new_pattern.pattern_id)
+        self.current_pattern = new_pattern
+
+        return surprise
+
+    def record_action_outcome(
+        self, action: int, resulting_pattern: Pattern | None, vitality_delta: float,
+    ) -> None:
+        """Record what happened when we took an action from the previous state.
+
+        Learns: "from pattern P, taking action A, I ended up in pattern Q
+        with vitality change V."
+        """
+        if self.prev_pattern is None or resulting_pattern is None:
+            return
+
+        key = (self.prev_pattern.pattern_id, action)
+
+        # Update transition strengths
+        targets = self._action_transitions.setdefault(key, {})
+        pid = resulting_pattern.pattern_id
+        targets[pid] = targets.get(pid, 0.0) + 0.1 * (1.0 - targets.get(pid, 0.0))
+
+        # Update vitality expectation (exponential moving average)
+        if key in self._action_vitality:
+            self._action_vitality[key] = (
+                0.7 * self._action_vitality[key] + 0.3 * vitality_delta
+            )
+        else:
+            self._action_vitality[key] = vitality_delta
+
+    def predict_action_outcome(self, action: int) -> tuple[Pattern, float] | None:
+        """Predict the outcome of taking an action from the current state.
+
+        Returns (predicted_pattern, confidence) or None if no data.
+        """
+        if self.current_pattern is None:
+            return None
+        key = (self.current_pattern.pattern_id, action)
+        targets = self._action_transitions.get(key)
+        if not targets:
+            return None
+
+        best_pid = max(targets, key=targets.get)  # type: ignore[arg-type]
+        best_strength = targets[best_pid]
+
+        for p in self.memory.distinction.patterns:
+            if p.pattern_id == best_pid:
+                return p, best_strength
+        return None
+
+    def predict_action_vitality(self, action: int) -> float | None:
+        """Predict the expected vitality change from taking an action.
+
+        Returns expected vitality delta, or None if no data.
+        """
+        if self.current_pattern is None:
+            return None
+        key = (self.current_pattern.pattern_id, action)
+        return self._action_vitality.get(key)
+
+    def predict(self) -> tuple[Pattern, float] | None:
+        """Get the current prediction for the next signal.
+
+        Returns (predicted_pattern, confidence) or None if no prediction.
+        """
+        return self.last_prediction
+
+    def surprise(self, predicted_pattern: Pattern | None, actual_signal: Signal) -> float:
+        """Compute surprise: how different is reality from prediction?
+
+        Returns a value in [0, 1]:
+        - 0.0 = perfect prediction (no surprise)
+        - 1.0 = maximum surprise (completely unexpected)
+        """
+        if predicted_pattern is None:
+            return 1.0  # No prediction = maximum surprise
+
+        sim = predicted_pattern.similarity(actual_signal)
+        return 1.0 - max(0.0, sim)
+
+    def _compute_surprise(self, actual_pattern: Pattern) -> float:
+        """Internal surprise computation using current prediction state."""
+        if self.last_prediction is None:
+            return 1.0
+
+        predicted_pattern, confidence = self.last_prediction
+        if predicted_pattern.pattern_id == actual_pattern.pattern_id:
+            return 0.0  # Exact pattern match
+
+        # Compute based on centroid similarity
+        norm_p = np.linalg.norm(predicted_pattern.centroid)
+        norm_a = np.linalg.norm(actual_pattern.centroid)
+        if norm_p == 0.0 or norm_a == 0.0:
+            return 1.0
+        sim = float(np.dot(predicted_pattern.centroid, actual_pattern.centroid) / (norm_p * norm_a))
+        return 1.0 - max(0.0, sim)
+
+    @property
+    def average_surprise(self) -> float:
+        """Average surprise per observation."""
+        if self.observation_count == 0:
+            return 1.0
+        return self.total_surprise / self.observation_count
+
+    def reset_stats(self) -> None:
+        """Reset surprise tracking (e.g. between episodes)."""
+        self.total_surprise = 0.0
+        self.observation_count = 0
+
+    def tick(self) -> float:
+        """Advance one tick: decay, prune, compute maintenance cost.
+
+        Returns total maintenance cost (energy drain for having a brain).
+        Also cleans up action-transition data for evicted patterns.
+        """
+        cost = self.memory.tick()
+
+        # Clean action data for patterns that no longer exist
+        live_ids = {p.pattern_id for p in self.memory.distinction.patterns}
+        dead_keys = [
+            k for k in self._action_transitions
+            if k[0] not in live_ids
+        ]
+        for k in dead_keys:
+            del self._action_transitions[k]
+            self._action_vitality.pop(k, None)
+
+        # Also clean target references within surviving transitions
+        for key, targets in list(self._action_transitions.items()):
+            dead_targets = [pid for pid in targets if pid not in live_ids]
+            for pid in dead_targets:
+                del targets[pid]
+            if not targets:
+                del self._action_transitions[key]
+                self._action_vitality.pop(key, None)
+
+        return cost
