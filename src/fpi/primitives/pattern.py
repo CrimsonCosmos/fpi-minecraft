@@ -86,6 +86,21 @@ class Pattern:
                 n += 1
         return total / n if n > 0 else 0.0
 
+    def specificity(self) -> float:
+        """How specific is this pattern? High exposure + sharp centroid = specific.
+
+        Specific patterns are expensive to maintain (Occam's razor / FEP).
+        Sharpness = max(|centroid|) / mean(|centroid|): a pattern with one
+        dominant dimension is more specific than a flat one.
+        """
+        abs_centroid = np.abs(self.centroid)
+        mean_abs = float(np.mean(abs_centroid))
+        if mean_abs < 1e-10:
+            return 0.0
+        sharpness = float(np.max(abs_centroid)) / mean_abs
+        exposure_factor = min(self.exposure_count, 20) / 20.0
+        return sharpness * exposure_factor
+
     def fitness(self, current_tick: int) -> float:
         """How valuable is this pattern? Used for eviction decisions.
 

@@ -50,6 +50,8 @@ class WorldModel:
         maintenance_cost_per_association: float = 0.0,
         enable_salience: bool = False,
         modality_slices: list[tuple[int, int]] | None = None,
+        enable_complexity_cost: bool = False,
+        complexity_cost_rate: float = 0.0005,
     ) -> None:
         self.memory = AssociativeMemory(
             similarity_threshold=similarity_threshold,
@@ -61,6 +63,8 @@ class WorldModel:
             enable_salience=enable_salience,
             modality_slices=modality_slices,
         )
+        self._enable_complexity_cost = enable_complexity_cost
+        self._complexity_cost_rate = complexity_cost_rate
         self.current_pattern: Pattern | None = None
         self.prev_pattern: Pattern | None = None
         self.last_prediction: tuple[Pattern, float] | None = None
@@ -179,6 +183,62 @@ class WorldModel:
         key = (self.current_pattern.pattern_id, action)
         return self._action_vitality.get(key)
 
+    def predict_from(
+        self, pattern_id: int, action: int,
+    ) -> tuple[Pattern, float] | None:
+        """Predict outcome from any pattern, not just current.
+
+        Like predict_action_outcome but takes an explicit pattern_id.
+        Stateless: does not read or modify current_pattern.
+        """
+        key = (pattern_id, action)
+        targets = self._action_transitions.get(key)
+        if not targets:
+            return None
+
+        best_pid = max(targets, key=targets.get)  # type: ignore[arg-type]
+        best_strength = targets[best_pid]
+
+        for p in self.memory.distinction.patterns:
+            if p.pattern_id == best_pid:
+                return p, best_strength
+        return None
+
+    def predict_vitality_from(
+        self, pattern_id: int, action: int,
+    ) -> float | None:
+        """Predict vitality delta from any pattern, not just current.
+
+        Like predict_action_vitality but takes an explicit pattern_id.
+        """
+        key = (pattern_id, action)
+        return self._action_vitality.get(key)
+
+    def simulate_trajectory(
+        self, start_pattern_id: int, actions: list[int],
+    ) -> tuple[float, list[int]]:
+        """Simulate a sequence of actions from a starting pattern.
+
+        Returns (total_predicted_vitality, list_of_pattern_ids).
+        Stateless: does NOT mutate current_pattern or any model state.
+        This is forward simulation — the agent hallucinating possible futures.
+        """
+        total_vitality = 0.0
+        pattern_ids = [start_pattern_id]
+        current_pid = start_pattern_id
+
+        for action in actions:
+            vit = self.predict_vitality_from(current_pid, action)
+            if vit is not None:
+                total_vitality += vit
+
+            pred = self.predict_from(current_pid, action)
+            if pred is not None:
+                current_pid = pred[0].pattern_id
+            pattern_ids.append(current_pid)
+
+        return total_vitality, pattern_ids
+
     def update_salience(
         self, actual_delta: float, action_taken: int | None,
     ) -> None:
@@ -253,6 +313,20 @@ class WorldModel:
         self.total_surprise = 0.0
         self.observation_count = 0
 
+    def complexity_cost(self) -> float:
+        """Model complexity = sum of pattern specificities.
+
+        FEP: agent pays for model complexity, not just prediction error.
+        Specific, well-worn patterns are expensive. This creates Occam's
+        razor pressure — prefer simpler models that still predict well.
+        """
+        if not self._enable_complexity_cost:
+            return 0.0
+        total = sum(
+            p.specificity() for p in self.memory.distinction.patterns
+        )
+        return total * self._complexity_cost_rate
+
     def tick(self) -> float:
         """Advance one tick: decay, prune, compute maintenance cost.
 
@@ -260,6 +334,7 @@ class WorldModel:
         Also cleans up action-transition data for evicted patterns.
         """
         cost = self.memory.tick()
+        cost += self.complexity_cost()
 
         # Clean action data for patterns that no longer exist
         live_ids = {p.pattern_id for p in self.memory.distinction.patterns}

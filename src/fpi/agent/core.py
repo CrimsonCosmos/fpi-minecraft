@@ -22,7 +22,16 @@ import numpy as np
 
 from typing import TYPE_CHECKING
 
+from ..primitives.affect import AffectState, AffectStream
+from ..primitives.attention import AttentionGate
 from ..primitives.signal import Signal
+from ..memory.working_memory import WorkingMemory
+from ..memory.predictive_hierarchy import PredictiveHierarchy
+from ..memory.episodic import Episode, EpisodicMemory
+from ..memory.sequence import SequenceMemory
+from ..memory.temporal import TemporalHierarchy
+from .options import OptionDiscovery, OptionExecutor
+from .internal_society import InternalSociety, ActionContext
 from ..primitives.vitality import Vitality
 from ..primitives.valence import Valence
 from ..world_model.model import WorldModel
@@ -77,6 +86,23 @@ class Agent:
         self_model: SelfModel | None = None,
         enable_salience: bool = False,
         modality_slices: list[tuple[int, int]] | None = None,
+        enable_complexity_cost: bool = False,
+        complexity_cost_rate: float = 0.0005,
+        enable_affect: bool = False,
+        enable_attention: bool = False,
+        enable_working_memory: bool = False,
+        enable_options: bool = False,
+        internal_society: InternalSociety | None = None,
+        enable_predictive_hierarchy: bool = False,
+        ph_num_levels: int = 3,
+        ph_surprise_weight: float = 0.3,
+        enable_episodic_memory: bool = False,
+        episodic_capacity: int = 50,
+        episodic_surprise_threshold: float = 0.7,
+        enable_sequence_memory: bool = False,
+        sequence_window: int = 3,
+        temporal_scales: tuple[int, ...] | None = None,
+        th_surprise_weight: float = 0.2,
     ) -> None:
         self.world_model = WorldModel(
             similarity_threshold=similarity_threshold,
@@ -87,11 +113,70 @@ class Agent:
             maintenance_cost_per_association=maintenance_cost_per_association,
             enable_salience=enable_salience,
             modality_slices=modality_slices,
+            enable_complexity_cost=enable_complexity_cost,
+            complexity_cost_rate=complexity_cost_rate,
         )
         self.vitality = Vitality()
         self.valence = Valence(learning_rate=valence_learning_rate)
         self._exploration_base = exploration_base
         self._self_model = self_model
+        self._affect: AffectStream | None = AffectStream() if enable_affect else None
+
+        # Attention gate (Global Workspace — selective channel competition)
+        self._attention: AttentionGate | None = None
+        if enable_attention and modality_slices:
+            self._attention = AttentionGate(capacity=2, suppress_factor=0.1)
+
+        # Working memory (Baddeley — capacity-limited active buffer)
+        self._working_memory: WorkingMemory | None = None
+        if enable_working_memory:
+            self._working_memory = WorkingMemory()
+
+        # Options (Sutton — temporal abstraction / habits)
+        self._option_discovery: OptionDiscovery | None = None
+        self._option_executor: OptionExecutor | None = None
+        if enable_options:
+            self._option_discovery = OptionDiscovery()
+            self._option_executor = OptionExecutor()
+
+        # Internal Society (Minsky — competing specialists)
+        self._internal_society = internal_society
+
+        # Predictive Hierarchy (Rao & Ballard — hierarchical predictive coding)
+        self._predictive_hierarchy: PredictiveHierarchy | None = None
+        self._ph_surprise_weight = ph_surprise_weight
+        self._base_similarity_threshold = similarity_threshold
+        if enable_predictive_hierarchy:
+            self._predictive_hierarchy = PredictiveHierarchy(
+                num_levels=ph_num_levels,
+                base_threshold=similarity_threshold,
+                base_max_patterns=max_patterns or 20,
+            )
+
+        # Episodic memory (Tulving — high-surprise event snapshots)
+        self._episodic: EpisodicMemory | None = None
+        self._episodic_surprise_threshold = episodic_surprise_threshold
+        if enable_episodic_memory:
+            self._episodic = EpisodicMemory(capacity=episodic_capacity)
+
+        # Level 2: hierarchical pattern composition
+        # TemporalHierarchy supersedes SequenceMemory (same as Watcher)
+        self._sequence_memory: SequenceMemory | None = None
+        self._temporal_hierarchy: TemporalHierarchy | None = None
+        self._th_surprise_weight = th_surprise_weight
+        if temporal_scales is not None:
+            self._temporal_hierarchy = TemporalHierarchy(
+                scales=temporal_scales,
+                similarity_threshold=similarity_threshold,
+                max_patterns_per_scale=max_patterns or 15,
+            )
+        elif enable_sequence_memory:
+            self._sequence_memory = SequenceMemory(
+                window_size=sequence_window,
+                similarity_threshold=similarity_threshold,
+                max_patterns=max_patterns or 20,
+            )
+
         self.history: list[StepResult] = []
         self._tick = 0
         self._rng = np.random.default_rng(seed)
@@ -160,6 +245,65 @@ class Agent:
         if not action_space:
             return -1
 
+        # --- Options: if an option is active, follow it ---
+        if self._option_executor is not None:
+            option_action = self._option_executor.next_action()
+            if option_action is not None:
+                return option_action
+            # Try to initiate a new option from current state
+            if self.world_model.current_pattern is not None:
+                initiated = self._option_executor.should_initiate(
+                    self.world_model.current_pattern.pattern_id,
+                    self.vitality.urgency,
+                )
+                if initiated is not None:
+                    option_action = self._option_executor.next_action()
+                    if option_action is not None:
+                        return option_action
+
+        # --- Internal Society: delegate to competing specialists ---
+        if self._internal_society is not None:
+            wm_contents = None
+            if self._working_memory is not None:
+                wm_contents = self._working_memory.contents()
+            affect_state = None
+            if self._affect is not None:
+                affect_state = self._affect.current_state
+            episodic_recalls = None
+            if self._episodic is not None and self.world_model.current_pattern is not None:
+                episodic_recalls = self._episodic.recall(
+                    self.world_model.current_pattern.centroid, k=3,
+                )
+            sequence_prediction = None
+            if self._sequence_memory is not None:
+                sequence_prediction = self._sequence_memory.predict_constituent_ids()
+            temporal_predictions = None
+            if self._temporal_hierarchy is not None:
+                th_preds = self._temporal_hierarchy.predict()
+                temporal_predictions = {
+                    scale: (pred[0].constituent_ids, pred[1])
+                    for scale, pred in th_preds.items() if pred is not None
+                }
+            self_model_vitals = None
+            if self._self_model is not None:
+                self_model_vitals = self._self_model.vitals.as_dict()
+            context = ActionContext(
+                current_pattern=self.world_model.current_pattern,
+                vitality=self.vitality,
+                valence=self.valence,
+                world_model=self.world_model,
+                action_space=action_space,
+                rng=self._rng,
+                working_memory_contents=wm_contents,
+                affect_state=affect_state,
+                episodic_recalls=episodic_recalls,
+                sequence_prediction=sequence_prediction,
+                temporal_predictions=temporal_predictions,
+                self_model_vitals=self_model_vitals,
+            )
+            return self._internal_society.select_action(context)
+
+        # --- Fallback: inline scoring (original behavior) ---
         current = self.world_model.current_pattern
         if current is None:
             # No model yet — explore randomly
@@ -178,6 +322,14 @@ class Agent:
             # Volatility exploration bonus: when learning rate is high, explore more
             learning_explore_boost = 1.0 + vitals.learning_rate
 
+        # Episodic memory bias: "I've been somewhere like this before"
+        episodic_bias = 0.0
+        if self._episodic is not None and current is not None:
+            recalled = self._episodic.recall(current.centroid, k=3)
+            if recalled:
+                avg_ep_valence = sum(ep.valence for ep in recalled) / len(recalled)
+                episodic_bias = avg_ep_valence * 0.2
+
         scores: list[float] = []
         for action in action_space:
             # Try direct vitality prediction first (most useful)
@@ -193,7 +345,7 @@ class Agent:
                 uncertainty = 1.0 - confidence_effective
                 explore_bonus = uncertainty * 0.05 * (1.0 - self.vitality.urgency)
                 score += explore_bonus * learning_explore_boost
-                scores.append(score)
+                scores.append(score + episodic_bias)
             elif prediction is not None:
                 # Have state prediction but no vitality data — use pattern valence
                 pattern, confidence = prediction
@@ -203,11 +355,11 @@ class Agent:
                 uncertainty = 1.0 - confidence_effective
                 explore_bonus = uncertainty * 0.05 * (1.0 - self.vitality.urgency)
                 score += explore_bonus * learning_explore_boost
-                scores.append(score)
+                scores.append(score + episodic_bias)
             else:
                 # Unknown outcome — exploration bonus (higher when safe)
                 explore_bonus = 0.05 * (1.0 - self.vitality.urgency)
-                scores.append(explore_bonus * learning_explore_boost)
+                scores.append(explore_bonus * learning_explore_boost + episodic_bias)
 
         # With some probability, explore instead of exploit
         # Exploration probability decreases with urgency
@@ -222,6 +374,24 @@ class Agent:
         # Choose the highest-scoring action
         best_idx = int(np.argmax(scores))
         return action_space[best_idx]
+
+    def _compute_attention_priorities(
+        self, slices: list[tuple[int, int]],
+    ) -> list[float]:
+        """Per-modality priority for attention gating.
+
+        WM bias: if working memory holds a high-valence item, boost the
+        modality whose centroid energy matches it.
+        """
+        priorities = [1.0] * len(slices)
+        if self._working_memory is not None:
+            best = self._working_memory.best_item()
+            if best is not None and best.centroid is not None:
+                for i, (start, end) in enumerate(slices):
+                    if end <= len(best.centroid):
+                        energy = float(np.sum(np.abs(best.centroid[start:end])))
+                        priorities[i] += energy * 0.5
+        return priorities
 
     def step_with_action(
         self,
@@ -254,8 +424,41 @@ class Agent:
         vitality_after = self.vitality.energy
         actual_delta = vitality_after - vitality_before
 
+        # --- Predictive Hierarchy: top-down bias (before observe) ---
+        if self._predictive_hierarchy is not None:
+            if self._predictive_hierarchy.num_levels > 1:
+                bias = self._predictive_hierarchy._top_down_bias(0)
+                self.world_model.memory.distinction.similarity_threshold = max(
+                    0.3, self._base_similarity_threshold - bias * 0.5,
+                )
+
+        # --- Attention gate: filter observation before pattern matching ---
+        if self._attention is not None:
+            slices = self.world_model.memory.distinction.modality_slices
+            if slices:
+                priorities = self._compute_attention_priorities(slices)
+                arousal = 0.0
+                if self._affect is not None:
+                    arousal = self._affect.current_state.arousal
+                observation = self._attention.gate(
+                    observation, slices, priorities, arousal,
+                )
+
         # Observe the world (learn patterns, associations, predictions)
         surprise = self.world_model.observe(observation)
+
+        # --- Predictive Hierarchy: observe + blend surprise + restore threshold ---
+        if self._predictive_hierarchy is not None:
+            self._predictive_hierarchy.observe(observation, tick=self._tick)
+            ph_agg = self._predictive_hierarchy.aggregate_surprise()
+            w = self._ph_surprise_weight
+            surprise = (1.0 - w) * surprise + w * ph_agg
+            self._predictive_hierarchy.tick()
+            # Restore base threshold (bias is per-tick, not cumulative)
+            self.world_model.memory.distinction.similarity_threshold = (
+                self._base_similarity_threshold
+            )
+
         predicted_correctly = surprise == 0.0
 
         # Feed self-model with cognitive state from this observation
@@ -276,6 +479,15 @@ class Agent:
                 self.world_model.current_pattern.pattern_id,
                 actual_delta,
             )
+
+        # --- Working Memory: hold high-valence or high-surprise patterns ---
+        if self._working_memory is not None and self.world_model.current_pattern is not None:
+            pattern = self.world_model.current_pattern
+            v = self.valence.get(pattern.pattern_id)
+            if abs(v) > 0.1 or surprise >= 0.5:
+                self._working_memory.hold(pattern.pattern_id, pattern.centroid, v)
+            elif self._working_memory.contains(pattern.pattern_id):
+                self._working_memory.refresh(pattern.pattern_id)
 
         # Temporal credit assignment: retroactively adjust predecessors
         if self.world_model.current_pattern is not None:
@@ -308,8 +520,75 @@ class Agent:
                 actual_delta,
             )
 
+        # --- Option discovery: observe action stream and discover habits ---
+        if self._option_discovery is not None and action_taken is not None:
+            if self.world_model.current_pattern is not None:
+                v = self.valence.get(self.world_model.current_pattern.pattern_id)
+                self._option_discovery.observe(
+                    self.world_model.current_pattern.pattern_id, action_taken, v,
+                )
+                new_options = self._option_discovery.discover()
+                if self._option_executor is not None:
+                    for opt in new_options:
+                        self._option_executor.add_option(opt)
+
+        # --- Option termination on bad outcome ---
+        if (self._option_executor is not None
+                and self._option_executor.active_option is not None
+                and actual_delta < -0.05):
+            self._option_executor.terminate(success=False)
+
         # Update salience weights (learn which dimensions predict outcomes)
         self.world_model.update_salience(actual_delta, action_taken)
+
+        # --- Level 2: feed Level 1 pattern to temporal hierarchy or sequence memory ---
+        if self.world_model.current_pattern is not None:
+            if self._temporal_hierarchy is not None:
+                th_surprises = self._temporal_hierarchy.observe(
+                    self.world_model.current_pattern,
+                )
+                self._temporal_hierarchy.tick()
+                available = [s for s in th_surprises.values() if s is not None]
+                if available:
+                    th_agg = sum(available) / len(available)
+                    w = self._th_surprise_weight
+                    surprise = (1.0 - w) * surprise + w * th_agg
+            elif self._sequence_memory is not None:
+                self._sequence_memory.observe(self.world_model.current_pattern)
+                self._sequence_memory.tick()
+
+        # Update affect state (emotion = pattern in valence x arousal space)
+        if self._affect is not None:
+            arousal = surprise * self.vitality.urgency
+            self._affect.observe(
+                AffectState(valence=actual_delta, arousal=arousal),
+                timestamp=self._tick,
+            )
+            self._affect.tick()
+
+        # --- Episodic memory: record high-surprise moments ---
+        if (self._episodic is not None
+                and self.world_model.current_pattern is not None
+                and surprise >= self._episodic_surprise_threshold):
+            prev = self.world_model.prev_pattern
+            context_ids: tuple[int, ...] = ()
+            if prev is not None:
+                context_ids = (prev.pattern_id,)
+            self._episodic.record(Episode(
+                tick=self._tick,
+                pattern_id=self.world_model.current_pattern.pattern_id,
+                centroid=self.world_model.current_pattern.centroid.copy(),
+                surprise=surprise,
+                vitality=self.vitality.energy,
+                context_ids=context_ids,
+                valence=actual_delta,
+            ))
+
+        # --- Working Memory: tick (decay + maintenance cost) ---
+        if self._working_memory is not None:
+            wm_cost = self._working_memory.tick()
+            if wm_cost > 0:
+                self.vitality.spend(wm_cost)
 
         result = StepResult(
             observation=observation,

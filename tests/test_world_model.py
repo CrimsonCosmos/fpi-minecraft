@@ -128,3 +128,72 @@ class TestAgentIntegration:
         agent.run_episode(env)
         # Should form associations between consecutive patterns
         assert agent.association_count >= 4  # At least 0→1, 1→2, 2→3, 3→0
+
+
+class TestForwardSimulation:
+    """Tests for stateless multi-step prediction (generative model)."""
+
+    def _build_model_with_transitions(self):
+        """Build a WorldModel with known action-conditional transitions.
+
+        Creates patterns A, B, C and teaches:
+          A --(action 0)--> B (vitality +0.1)
+          B --(action 1)--> C (vitality +0.2)
+        """
+        wm = WorldModel(similarity_threshold=0.7)
+        sig_a = Signal(data=np.array([1.0, 0.0, 0.0, 0.0]))
+        sig_b = Signal(data=np.array([0.0, 1.0, 0.0, 0.0]))
+        sig_c = Signal(data=np.array([0.0, 0.0, 1.0, 0.0]))
+
+        # Observe to create patterns
+        wm.observe(sig_a)
+        pat_a = wm.current_pattern
+        wm.observe(sig_b)
+        pat_b = wm.current_pattern
+        wm.observe(sig_c)
+        pat_c = wm.current_pattern
+
+        # Teach action transitions by recording multiple times
+        for _ in range(5):
+            wm.current_pattern = pat_a
+            wm.prev_pattern = pat_a
+            wm.record_action_outcome(0, pat_b, 0.1)
+            wm.current_pattern = pat_b
+            wm.prev_pattern = pat_b
+            wm.record_action_outcome(1, pat_c, 0.2)
+
+        return wm, pat_a, pat_b, pat_c
+
+    def test_predict_from_explicit_pattern(self):
+        wm, pat_a, pat_b, _pat_c = self._build_model_with_transitions()
+        result = wm.predict_from(pat_a.pattern_id, 0)
+        assert result is not None
+        assert result[0].pattern_id == pat_b.pattern_id
+
+    def test_predict_vitality_from_explicit_pattern(self):
+        wm, pat_a, _pat_b, _pat_c = self._build_model_with_transitions()
+        vit = wm.predict_vitality_from(pat_a.pattern_id, 0)
+        assert vit is not None
+        assert vit > 0.0
+
+    def test_simulate_trajectory(self):
+        wm, pat_a, pat_b, pat_c = self._build_model_with_transitions()
+        total_vit, pids = wm.simulate_trajectory(pat_a.pattern_id, [0, 1])
+        assert pids == [pat_a.pattern_id, pat_b.pattern_id, pat_c.pattern_id]
+        assert total_vit > 0.0
+
+    def test_simulate_trajectory_unknown_action(self):
+        wm, pat_a, _pat_b, _pat_c = self._build_model_with_transitions()
+        # Action 99 has no learned data
+        total_vit, pids = wm.simulate_trajectory(pat_a.pattern_id, [99])
+        # No prediction -> stays at start, no vitality change
+        assert pids == [pat_a.pattern_id, pat_a.pattern_id]
+        assert total_vit == 0.0
+
+    def test_simulate_trajectory_stateless(self):
+        wm, pat_a, _pat_b, pat_c = self._build_model_with_transitions()
+        # Set current_pattern to C
+        wm.current_pattern = pat_c
+        # Simulate from A — should NOT change current_pattern
+        wm.simulate_trajectory(pat_a.pattern_id, [0, 1])
+        assert wm.current_pattern.pattern_id == pat_c.pattern_id
