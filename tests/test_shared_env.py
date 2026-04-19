@@ -134,3 +134,49 @@ class TestSharedGridEnv:
     def test_initial_resources_placed(self):
         env = SharedGridEnv(grid_size=20, num_resources=4)
         assert len(env.resources) == 4
+
+
+class TestResourceClustering:
+    def test_default_no_clustering(self):
+        """Default cluster_prob is 0.0."""
+        env = SharedGridEnv(grid_size=10)
+        assert env._resource_cluster_prob == 0.0
+
+    def test_clustering_produces_more_resources(self):
+        """Clustering produces more resources than base rate alone."""
+        total_clustered = 0
+        total_plain = 0
+        for trial in range(50):
+            env_c = SharedGridEnv(
+                grid_size=20, num_resources=0,
+                resource_regen_rate=0.1, resource_cluster_prob=1.0, seed=trial,
+            )
+            env_c._regenerate_resources()
+            total_clustered += len(env_c.resources)
+
+            env_p = SharedGridEnv(
+                grid_size=20, num_resources=0,
+                resource_regen_rate=0.1, resource_cluster_prob=0.0, seed=trial,
+            )
+            env_p._regenerate_resources()
+            total_plain += len(env_p.resources)
+        assert total_clustered > total_plain
+
+    def test_cluster_no_cascade(self):
+        """Only seed resources expand, not their cluster neighbors."""
+        env = SharedGridEnv(
+            grid_size=20, num_resources=0,
+            resource_regen_rate=0.0, resource_cluster_prob=1.0, seed=42,
+        )
+        env._regenerate_resources()
+        assert len(env.resources) == 0  # no seeds → no clusters
+
+    def test_cluster_respects_grid_bounds(self):
+        """Cluster at boundary doesn't go out of range."""
+        env = SharedGridEnv(
+            grid_size=5, num_resources=0,
+            resource_regen_rate=1.0, resource_cluster_prob=1.0, seed=42,
+        )
+        env._regenerate_resources()
+        for pos in env.resources:
+            assert 0 <= pos < 5

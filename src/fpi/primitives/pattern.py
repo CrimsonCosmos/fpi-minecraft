@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from numpy.typing import NDArray
 
+from .salience import Salience
 from .signal import Signal
 
 
@@ -50,6 +51,40 @@ class Pattern:
         if norm_c == 0.0 or norm_s == 0.0:
             return 0.0
         return float(np.dot(self.centroid, signal.data) / (norm_c * norm_s))
+
+    def weighted_similarity(
+        self, signal: Signal, weights: NDArray[np.float64],
+    ) -> float:
+        """Cosine similarity with per-dimension weighting."""
+        wc = self.centroid * weights
+        ws = signal.data * weights
+        norm_c = np.linalg.norm(wc)
+        norm_s = np.linalg.norm(ws)
+        if norm_c == 0.0 or norm_s == 0.0:
+            return 0.0
+        return float(np.dot(wc, ws) / (norm_c * norm_s))
+
+    def modal_similarity(
+        self,
+        signal: Signal,
+        weights: NDArray[np.float64],
+        slices: list[tuple[int, int]],
+    ) -> float:
+        """Per-modality weighted cosine similarity, averaged across modalities.
+
+        Each modality contributes equally regardless of dimension count.
+        """
+        total = 0.0
+        n = 0
+        for start, end in slices:
+            wc = self.centroid[start:end] * weights[start:end]
+            ws = signal.data[start:end] * weights[start:end]
+            nc = np.linalg.norm(wc)
+            ns = np.linalg.norm(ws)
+            if nc > 0.0 and ns > 0.0:
+                total += float(np.dot(wc, ws) / (nc * ns))
+                n += 1
+        return total / n if n > 0 else 0.0
 
     def fitness(self, current_tick: int) -> float:
         """How valuable is this pattern? Used for eviction decisions.
@@ -98,13 +133,29 @@ class Distinction:
     patterns: list[Pattern] = field(default_factory=list)
     similarity_threshold: float = 0.8
     max_patterns: int | None = None
+    enable_salience: bool = False
+    modality_slices: list[tuple[int, int]] | None = None
     _next_id: int = 0
     _current_tick: int = 0
     _last_evicted: int | None = None
+    _salience: Salience | None = field(default=None, repr=False)
+    _last_deviation: NDArray[np.float64] | None = field(default=None, repr=False)
+    _salience_window: int = 6
+    _deviation_buffer: list[NDArray[np.float64]] = field(default_factory=list, repr=False)
 
     def advance_tick(self) -> None:
         """Advance the internal clock."""
         self._current_tick += 1
+
+    def _similarity(self, pattern: Pattern, signal: Signal) -> float:
+        """Compute similarity, weighted by salience if enabled."""
+        if self._salience is not None and self.modality_slices is not None:
+            return pattern.modal_similarity(
+                signal, self._salience.weights, self.modality_slices,
+            )
+        if self._salience is not None:
+            return pattern.weighted_similarity(signal, self._salience.weights)
+        return pattern.similarity(signal)
 
     def distinguish(self, signal: Signal) -> tuple[Pattern, float]:
         """Map a signal to its best-matching pattern, or create a new one.
@@ -114,19 +165,31 @@ class Distinction:
             If a new pattern was created, similarity is 1.0 (exact match to itself).
         """
         self._last_evicted = None  # Reset per call
+        self._last_deviation = None
+
+        # Lazy-init salience on first signal
+        if self.enable_salience and self._salience is None:
+            self._salience = Salience.uniform(signal.dim)
 
         if not self.patterns:
             return self._create_pattern(signal), 1.0
 
         best_pattern = self.patterns[0]
-        best_sim = best_pattern.similarity(signal)
+        best_sim = self._similarity(best_pattern, signal)
         for p in self.patterns[1:]:
-            sim = p.similarity(signal)
+            sim = self._similarity(p, signal)
             if sim > best_sim:
                 best_sim = sim
                 best_pattern = p
 
         if best_sim >= self.similarity_threshold:
+            # Compute deviation BEFORE centroid update (for salience learning)
+            if self._salience is not None:
+                dev = np.abs(signal.data - best_pattern.centroid)
+                self._last_deviation = dev
+                self._deviation_buffer.append(dev)
+                if len(self._deviation_buffer) > self._salience_window:
+                    self._deviation_buffer.pop(0)
             best_pattern.update_centroid(signal, tick=self._current_tick)
             return best_pattern, best_sim
 
@@ -137,13 +200,26 @@ class Distinction:
         if not self.patterns:
             return None
         best_pattern = self.patterns[0]
-        best_sim = best_pattern.similarity(signal)
+        best_sim = self._similarity(best_pattern, signal)
         for p in self.patterns[1:]:
-            sim = p.similarity(signal)
+            sim = self._similarity(p, signal)
             if sim > best_sim:
                 best_sim = sim
                 best_pattern = p
         return best_pattern, best_sim
+
+    def update_salience(self, error: float) -> None:
+        """Update salience weights retroactively for all recent deviations.
+
+        Mirrors Valence.adjust_retroactive(): when a significant outcome
+        occurs, ALL recent deviations are updated with geometric decay so
+        that older deviations receive less credit.
+        """
+        if self._salience is None or not self._deviation_buffer:
+            return
+        for i, dev in enumerate(reversed(self._deviation_buffer)):
+            decayed_error = error * (0.85 ** i)
+            self._salience.update(dev, decayed_error)
 
     def _evict_weakest(self) -> int:
         """Evict the least-fit pattern. Returns the evicted pattern_id."""

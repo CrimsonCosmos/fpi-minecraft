@@ -48,6 +48,8 @@ class WorldModel:
         association_decay_rate: float = 0.0,
         maintenance_cost_per_pattern: float = 0.0,
         maintenance_cost_per_association: float = 0.0,
+        enable_salience: bool = False,
+        modality_slices: list[tuple[int, int]] | None = None,
     ) -> None:
         self.memory = AssociativeMemory(
             similarity_threshold=similarity_threshold,
@@ -56,6 +58,8 @@ class WorldModel:
             association_decay_rate=association_decay_rate,
             maintenance_cost_per_pattern=maintenance_cost_per_pattern,
             maintenance_cost_per_association=maintenance_cost_per_association,
+            enable_salience=enable_salience,
+            modality_slices=modality_slices,
         )
         self.current_pattern: Pattern | None = None
         self.prev_pattern: Pattern | None = None
@@ -174,6 +178,31 @@ class WorldModel:
             return None
         key = (self.current_pattern.pattern_id, action)
         return self._action_vitality.get(key)
+
+    def update_salience(
+        self, actual_delta: float, action_taken: int | None,
+    ) -> None:
+        """Compute error signal and update salience weights.
+
+        Uses vitality prediction error when available (primary), or
+        surprise * |actual_delta| as a bootstrap fallback.
+        """
+        if not self.memory.distinction.enable_salience:
+            return
+
+        # Primary: vitality prediction error from prev state
+        if action_taken is not None and self.prev_pattern is not None:
+            key = (self.prev_pattern.pattern_id, action_taken)
+            predicted = self._action_vitality.get(key)
+            if predicted is not None:
+                error = abs(actual_delta - predicted)
+            else:
+                # Fallback: surprise weighted by outcome magnitude
+                error = self.last_surprise * abs(actual_delta) if actual_delta != 0 else 0.0
+        else:
+            error = self.last_surprise * abs(actual_delta) if actual_delta != 0 else 0.0
+
+        self.memory.update_salience(error)
 
     def predict(self) -> tuple[Pattern, float] | None:
         """Get the current prediction for the next signal.

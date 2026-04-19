@@ -11,5 +11,6 @@ A Collective of Societies = Civilization. Same code, different scale.
 
 from .bridge import SignalBridge
 from .core import Society, SocietyStepResult
+from .social_society import SocialSociety
 
-__all__ = ["Society", "SignalBridge", "SocietyStepResult"]
+__all__ = ["Society", "SignalBridge", "SocietyStepResult", "SocialSociety"]

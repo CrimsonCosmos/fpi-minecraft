@@ -32,6 +32,9 @@ class SharedGridEnv:
         stay_cost: Energy cost of staying in place.
         max_steps: Maximum ticks per episode.
         seed: Random seed.
+        resource_cluster_prob: Probability that a newly spawned resource also
+            spawns on adjacent cells. Creates resource patches that reward
+            social information. Default 0.0 (no clustering).
     """
 
     NUM_POSITION_BASES = 6
@@ -46,11 +49,13 @@ class SharedGridEnv:
         stay_cost: float = 0.005,
         max_steps: int = 300,
         seed: int = 42,
+        resource_cluster_prob: float = 0.0,
     ) -> None:
         self._grid_size = grid_size
         self._num_resources = num_resources
         self._resource_value = resource_value
         self._resource_regen_rate = resource_regen_rate
+        self._resource_cluster_prob = resource_cluster_prob
         self._move_cost = move_cost
         self._stay_cost = stay_cost
         self._max_steps = max_steps
@@ -183,12 +188,29 @@ class SharedGridEnv:
             self._regen_bias[:] = 1.0
 
     def _regenerate_resources(self) -> None:
-        """Stochastically regenerate resources at empty cells."""
+        """Stochastically regenerate resources at empty cells.
+
+        Phase 1: natural spawning (collect seed positions first).
+        Phase 2: cluster expansion — only seeds expand, no cascading.
+        """
+        # Phase 1: natural spawning
+        new_positions = []
         for pos in range(self._grid_size):
             if pos not in self._resources:
                 rate = self._resource_regen_rate * self._regen_bias[pos]
                 if self._rng.random() < rate:
-                    self._resources.add(pos)
+                    new_positions.append(pos)
+
+        for pos in new_positions:
+            self._resources.add(pos)
+
+        # Phase 2: cluster expansion (seeds only, no cascading)
+        if self._resource_cluster_prob > 0:
+            for pos in new_positions:
+                for neighbor in [pos - 1, pos + 1]:
+                    if 0 <= neighbor < self._grid_size and neighbor not in self._resources:
+                        if self._rng.random() < self._resource_cluster_prob:
+                            self._resources.add(neighbor)
 
     def _make_observation(self, position: int) -> Signal:
         """Same Gaussian basis encoding as SurvivalEnv — position only."""

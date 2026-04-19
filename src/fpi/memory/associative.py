@@ -47,10 +47,14 @@ class AssociativeMemory:
         association_decay_rate: float = 0.0,
         maintenance_cost_per_pattern: float = 0.0,
         maintenance_cost_per_association: float = 0.0,
+        enable_salience: bool = False,
+        modality_slices: list[tuple[int, int]] | None = None,
     ) -> None:
         self.distinction = Distinction(
             similarity_threshold=similarity_threshold,
             max_patterns=max_patterns,
+            enable_salience=enable_salience,
+            modality_slices=modality_slices,
         )
         self.associations = AssociationMap(
             max_associations=max_associations,
@@ -86,11 +90,15 @@ class AssociativeMemory:
             return []
 
         scored = [
-            (p, p.similarity(query))
+            (p, self.distinction._similarity(p, query))
             for p in self.distinction.patterns
         ]
         scored.sort(key=lambda x: x[1], reverse=True)
         return scored[:top_k]
+
+    def update_salience(self, error: float) -> None:
+        """Update salience weights based on outcome error."""
+        self.distinction.update_salience(error)
 
     def associate(self, source_id: int, target_id: int, reinforce: bool = True) -> Association:
         """Form or strengthen an association between two patterns.

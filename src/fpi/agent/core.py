@@ -75,6 +75,8 @@ class Agent:
         maintenance_cost_per_pattern: float = 0.0,
         maintenance_cost_per_association: float = 0.0,
         self_model: SelfModel | None = None,
+        enable_salience: bool = False,
+        modality_slices: list[tuple[int, int]] | None = None,
     ) -> None:
         self.world_model = WorldModel(
             similarity_threshold=similarity_threshold,
@@ -83,6 +85,8 @@ class Agent:
             association_decay_rate=association_decay_rate,
             maintenance_cost_per_pattern=maintenance_cost_per_pattern,
             maintenance_cost_per_association=maintenance_cost_per_association,
+            enable_salience=enable_salience,
+            modality_slices=modality_slices,
         )
         self.vitality = Vitality()
         self.valence = Valence(learning_rate=valence_learning_rate)
@@ -303,6 +307,9 @@ class Agent:
                 self.world_model.current_pattern,
                 actual_delta,
             )
+
+        # Update salience weights (learn which dimensions predict outcomes)
+        self.world_model.update_salience(actual_delta, action_taken)
 
         result = StepResult(
             observation=observation,
