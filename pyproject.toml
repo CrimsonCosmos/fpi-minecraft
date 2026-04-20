@@ -18,6 +18,7 @@ dev = [
 
 [project.scripts]
 fpi = "fpi.live.cli:main"
+fpi-minecraft = "fpi.minecraft.runner:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/fpi"]

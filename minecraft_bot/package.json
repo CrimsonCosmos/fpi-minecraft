@@ -1,0 +1,9 @@
+{
+  "name": "fpi-minecraft-bot",
+  "version": "1.0.0",
+  "description": "Mineflayer bot with TCP bridge for FPI agent",
+  "main": "bot.js",
+  "dependencies": {
+    "mineflayer": "^4.14.0"
+  }
+}
